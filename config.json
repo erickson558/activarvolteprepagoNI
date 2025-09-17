@@ -1,0 +1,14 @@
+{
+  "version": "0.0.5",
+  "last_code_hash": "5229af80ae355b7ae8a93858291e7a05040502b8491b77428d9c4770a03d1d15",
+  "window_geometry": "1000x640+1842+22",
+  "autostart": true,
+  "autoclose_enabled": true,
+  "autoclose_seconds": 60,
+  "status_text": "Repo existente: realizando commit/push…",
+  "shortcuts_enabled": true,
+  "project_path": "C:\\Program Files (x86)\\EasyPHP-Webserver-14.1b2\\www\\monitoreos\\activarvolteprepagoNI",
+  "repo_name": "activarvolteprepagoNI",
+  "commit_message": "Actualización automática",
+  "create_readme_if_missing": true
+}
