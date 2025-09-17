@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-Git Helper GUI – v0.1.2
-- Stash automático antes de reescribir historia (filter-branch); restaura después.
-- Silencia warning de filter-branch (FILTER_BRANCH_SQUELCH_WARNING=1).
-- Evita "pathspec ... did not match" verificando existencia y tracking antes de untrack.
-- Subprocess sin consolas (CREATE_NO_WINDOW), logs UTF-8, statusbar con countdown.
-- Limpieza de historial si GH001 (blobs >100MB): intenta 'git filter-repo', fallback a 'git filter-branch'.
-- Pre-commit: ignora y untrackea archivos > max_file_size_mb y autogit.exe.
-- Reintentos de push con mitigación de timeouts (HTTP/1.1, postBuffer, repack, gc).
-- Crea repo remoto (gh) si no existe; actualiza origin según método (gh/https_pat/ssh).
+Git Helper GUI – v0.1.3
+- Limpieza robusta si GitHub rechaza por >100MB (GH001):
+  * Prioriza 'git filter-repo' (si está instalado).
+  * Fallback: 'git filter-branch' con --index-filter, --prune-empty y --tag-name-filter cat.
+  * Detección de TODAS las rutas históricas de patrones (p.ej. 'autogit.exe', 'autogit*.exe').
+  * Stash/restore automático para evitar "unstaged changes".
+  * Force push de ramas y tags tras la limpieza.
+- Evita "pathspec ... did not match" verificando existencia y tracking.
+- Subprocess ocultos (sin ventanas), logs UTF-8, statusbar con cuenta regresiva.
+- Reintentos de push con mitigaciones de timeout (HTTP/1.1, postBuffer, repack, gc).
+- Creación del repo remoto (gh) si no existe; actualización de origin por método (gh/https_pat/ssh).
 - Persistencia completa de parámetros de GUI en config_autogit.json.
 """
 
@@ -102,11 +104,11 @@ DEFAULT_CONFIG = {
 
     # Control grandes / limpieza historia
     "max_file_size_mb": 95,
-    "history_purge_patterns": ["autogit.exe"],
+    "history_purge_patterns": ["autogit.exe", "autogit*.exe"],
     "force_push_after_purge": True
 }
 
-# .gitignore base (incluye variantes *autogit*)
+# .gitignore base
 GITIGNORE_LINES = [
     "# --- GitHelper default ---",
     "config.json",
@@ -366,10 +368,14 @@ class App(tk.Tk):
             self.project_path_var.set(path); self._on_project_path_change()
 
     def _browse_ssh_key(self):
-        path = filedialog.askopenfilename(initialdir=os.path.expanduser("~"), title="Selecciona tu clave privada",
-                                          filetypes=[("Claves", "*"), ("Todos", "*.*")])
+        path = filedialog.askopenfilename(
+            initialdir=os.path.expanduser("~"),
+            title="Selecciona tu clave privada",
+            filetypes=[("Claves", "*"), ("Todos", "*.*")],
+        )
         if path:
-            self.ssh_key_var.set(path); self._on_str_change("ssh_key_path", self.ssh_key_var.get())
+            self.ssh_key_var.set(path)
+            self._on_str_change("ssh_key_path", self.ssh_key_var.get())
 
     def _autodetect_repo_name(self):
         p = self.project_path_var.get().strip() or app_dir()
@@ -546,7 +552,7 @@ class App(tk.Tk):
         return rc == 0
 
     def _save_pat_in_credential_manager(self, user, token):
-        """Stub opcional: aquí podrías integrar 'cmdkey' o Manager via wincred; dejamos no-op seguro."""
+        """Stub: aquí puedes integrar 'cmdkey' o wincred; se deja no-op seguro."""
         self.worker_queue.put(("log", "PAT no se persiste automáticamente (stub)."))
 
     # --- .gitignore / untrack / tamaño ---
@@ -631,14 +637,14 @@ class App(tk.Tk):
                     if os.path.getsize(p) > limit:
                         rel = os.path.relpath(p, project_path); big.append(rel)
                 except: pass
-        # proteger autogit.exe explícitamente
+        # proteger autogit.exe explícitamente si existe
         special = "autogit.exe"; sp = os.path.join(project_path, special)
         if os.path.exists(sp):
             rel = os.path.relpath(sp, project_path)
             if rel not in big: big.append(rel)
         return big
 
-    # --- Limpieza de HISTORIA ---
+    # --- Limpieza de HISTORIA (filter-repo / filter-branch) ---
     def _run_filter_repo(self, project_path, paths):
         """Usa 'git filter-repo' (si está instalado) para purgar paths del historial."""
         try:
@@ -675,19 +681,60 @@ class App(tk.Tk):
             self.worker_queue.put(("log","Restaurando cambios desde stash…"))
             self._run_cmd(["git","stash","pop"], cwd=cwd)
 
+    def _find_paths_in_history(self, project_path, name_patterns):
+        """
+        Devuelve rutas históricas (relativas) cuyo basename coincida con cualquiera
+        de los patrones dados (case-insensitive). Si un patrón incluye '*', usa
+        coincidencia 'contains' básica (útil para 'autogit*.exe').
+        """
+        rc, out = self._run_cmd_capture(["git","rev-list","--objects","--all"], project_path)
+        if rc != 0 or not out:
+            return []
+        lines = (out or "").splitlines()
+        pats = [p.lower() for p in name_patterns if p]
+        result = set()
+        for ln in lines:
+            parts = ln.split(" ", 1)
+            if len(parts) != 2:
+                continue
+            rel = parts[1].strip().replace("\\", "/")
+            base = os.path.basename(rel).lower()
+            for pat in pats:
+                if "*" in pat:
+                    if pat.replace("*","") in base:
+                        result.add(rel)
+                else:
+                    if base == pat:
+                        result.add(rel)
+        return sorted(result)
+
     def _run_filter_branch(self, project_path, paths):
-        """Fallback: git filter-branch (lento pero sin dependencias)."""
+        """
+        Fallback sin dependencias: usa --index-filter (rápido) para eliminar del
+        índice esos paths en TODO el historial. Prunea commits vacíos y reescribe tags.
+        """
+        if not paths:
+            return True
+
         stashed = self._prepare_history_rewrite(project_path)
         env = os.environ.copy()
         env["FILTER_BRANCH_SQUELCH_WARNING"] = "1"
 
-        rm_cmd = " && ".join([f"git rm -q -f --cached --ignore-unmatch {p}" for p in paths]) or "echo noop"
-        rc = self._run_cmd(["git","filter-branch","-f","--tree-filter", rm_cmd, "--","--all"],
-                           cwd=project_path, env=env)
+        rm_parts = [f"git rm -q -f --cached --ignore-unmatch {p}" for p in paths]
+        rm_cmd = " && ".join(rm_parts) or "echo noop"
+
+        rc = self._run_cmd(
+            ["git","filter-branch","-f","--prune-empty","--tag-name-filter","cat",
+             "--index-filter", rm_cmd, "--","--all"],
+            cwd=project_path, env=env
+        )
         if rc != 0:
             self._restore_after_rewrite(project_path, stashed)
             return False
 
+        # Limpiezas post-rewrite
+        self._run_cmd(["git","for-each-ref","--format=%(refname)","refs/original/"], cwd=project_path, env=env)
+        self._run_cmd(["git","update-ref","-d","refs/original/refs/heads/main"], cwd=project_path, env=env)
         self._run_cmd(["git","reflog","expire","--expire=now","--all"], cwd=project_path, env=env)
         self._run_cmd(["git","gc","--prune=now","--aggressive"], cwd=project_path, env=env)
 
@@ -695,16 +742,49 @@ class App(tk.Tk):
         return True
 
     def _purge_history_paths(self, project_path, patterns):
-        if not patterns: return True
-        self.worker_queue.put(("log", f"Iniciando limpieza de historia para: {', '.join(patterns)}"))
-        ok = self._run_filter_repo(project_path, patterns)
+        """
+        Acepta nombres (p.ej. 'autogit.exe', 'autogit*.exe') o rutas relativas.
+        - Si no hay '/', se consideran NOMBRES y se buscan todas las rutas históricas.
+        - Prioriza 'git filter-repo'; si no existe, usa 'filter-branch' con index-filter.
+        """
+        if not patterns:
+            return True
+
+        names, routes = [], []
+        for p in patterns:
+            if ("/" in p) or ("\\" in p):
+                routes.append(p.replace("\\","/"))
+            else:
+                names.append(p)
+
+        to_purge = []
+        if names:
+            hist_routes = self._find_paths_in_history(project_path, names)
+            to_purge.extend(hist_routes)
+        to_purge.extend(routes)
+
+        # Quita duplicados conservando orden
+        seen = set(); expanded = []
+        for r in to_purge:
+            if r not in seen:
+                seen.add(r); expanded.append(r)
+
+        if not expanded:
+            self.worker_queue.put(("log", "No se encontraron rutas históricas a purgar."))
+            return True
+
+        self.worker_queue.put(("log", "Rutas a purgar del historial: " + ", ".join(expanded)))
+
+        ok = self._run_filter_repo(project_path, expanded)
         if not ok:
-            self.worker_queue.put(("log","filter-repo no disponible o falló; usando filter-branch (lento)…"))
-            ok = self._run_filter_branch(project_path, patterns)
+            self.worker_queue.put(("log", "filter-repo no disponible o falló; usando filter-branch (lento)…"))
+            ok = self._run_filter_branch(project_path, expanded)
+
         if ok:
-            self.worker_queue.put(("log","Limpieza de historia completada."))
+            self.worker_queue.put(("log", "Limpieza de historia completada."))
         else:
-            self.worker_queue.put(("log","ERROR: no se pudo limpiar la historia."))
+            self.worker_queue.put(("log", "ERROR: no se pudo limpiar la historia."))
+
         return ok
 
     # --- Push con reintentos + detección GH001 ---
@@ -725,13 +805,16 @@ class App(tk.Tk):
                     self._untrack_list(project_path, large_now)
                     self._run_cmd(["git","add",".gitignore"], cwd=project_path)
                     self._run_cmd(["git","commit","--amend","-C","HEAD"], cwd=project_path)
-                # Limpiar HISTORIA
+
+                # Limpiar HISTORIA (expande patrones + rutas históricas)
                 purge_patterns = list(set(self.cfg.get("history_purge_patterns", ["autogit.exe"]) + large_now))
                 if not self._purge_history_paths(project_path, purge_patterns):
                     return rc
-                # Force push
+
+                # Force push: ramas y tags
                 if self.cfg.get("force_push_after_purge", True):
-                    self._run_cmd(["git","push","--force","--prune","--tags",origin,"+refs/heads/*:refs/heads/*"], cwd=project_path)
+                    self._run_cmd(["git","push","--force","--prune",origin,"+refs/heads/*:refs/heads/*"], cwd=project_path)
+                    self._run_cmd(["git","push","--force","--prune",origin,"+refs/tags/*:refs/tags/*"], cwd=project_path)
                     return 0
                 else:
                     continue
@@ -815,13 +898,12 @@ class App(tk.Tk):
 
             # .gitignore + untrack básicos
             self._ensure_gitignore(project_path)
-            # intenta desindexar variantes bajo control de la app + el exe empacado si aplica
             exe_name = os.path.basename(sys.executable) if getattr(sys,'frozen',False) else None
             to_untrack = ["config.json","log.txt","config_autogit.json","log_autogit.txt"]
             if exe_name: to_untrack.append(exe_name)
             self._untrack_list(project_path, to_untrack)
 
-            # BLOQUE: archivos grandes en working tree (pre-commit)
+            # Pre-chequeo de archivos grandes en working tree
             large = self._scan_large_files(project_path)
             if large:
                 self._append_gitignore_patterns(project_path, large)
@@ -913,8 +995,6 @@ class App(tk.Tk):
         except queue.Empty:
             pass
         self.after(120, self._poll_worker_queue)
-
-    def _show_about(self): AboutDialog(self, self.cfg.get("version", INITIAL_VERSION))
 
     def on_close(self):
         try:
